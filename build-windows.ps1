@@ -61,7 +61,7 @@ $BaseSpec = ((& git -C $Template show "HEAD:buildspec.json") -join "`n") | Conve
 if ($LASTEXITCODE -ne 0) { throw 'Reading pinned buildspec failed.' }
 $BaseSpec.name = $Plugin
 $BaseSpec.displayName = 'Millenn1um Preview Optimizer'
-$BaseSpec.version = '0.1.0'
+$BaseSpec.version = '0.2.0'
 $BaseSpec.author = 'Millenn1um'
 $BaseSpec.website = 'https://github.com/Millenn1um'
 $BaseSpec.email = ''

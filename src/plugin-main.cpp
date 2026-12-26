@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Millenn1um Preview Optimizer, experimental Windows x64 OBS dock.
+// Millenn1um Preview Optimizer v0.2, integrated Windows x64 Program preview.
 #include <obs-module.h>
 #include <obs-frontend-api.h>
 #include <graphics/graphics.h>
@@ -7,7 +7,12 @@
 
 #include "preview_core.hpp"
 
+#include <QAction>
+#include <QCheckBox>
 #include <QComboBox>
+#include <QDockWidget>
+#include <QFrame>
+#include <QMenu>
 #include <QDir>
 #include <QEvent>
 #include <QFileInfo>
@@ -32,7 +37,7 @@
 OBS_DECLARE_MODULE()
 MODULE_EXPORT const char *obs_module_name(void) { return "Millenn1um Preview Optimizer"; }
 MODULE_EXPORT const char *obs_module_description(void) {
-    return "An optional, frame-limited GPU-only Program preview dock.";
+    return "A frame-limited GPU-only Program preview integrated in the OBS canvas area.";
 }
 
 namespace {
@@ -44,6 +49,7 @@ constexpr char kName[] = "Millenn1um Preview Optimizer";
 class RenderSurface final : public QWidget {
 public:
     explicit RenderSurface(QWidget *parent) : QWidget(parent) {
+        setAttribute(Qt::WA_DontCreateNativeAncestors);
         setAttribute(Qt::WA_NativeWindow);
         setAttribute(Qt::WA_PaintOnScreen);
         setAttribute(Qt::WA_NoSystemBackground);
@@ -58,7 +64,8 @@ class PreviewHost final : public QWidget {
 public:
     RenderSurface *surface;
     explicit PreviewHost(QWidget *parent) : QWidget(parent), surface(new RenderSurface(this)) {
-        setMinimumSize(160, 90);
+        setMinimumSize(0, 0);
+        setAttribute(Qt::WA_StyledBackground);
         setStyleSheet("background: #151515;");
         surface->hide();
     }
@@ -77,10 +84,23 @@ protected:
 };
 
 class PreviewDock final : public QWidget {
-    PreviewHost *host_;
+    // The preview is a child of OBS's disabled-preview placeholder, never a
+    // replacement/deletion of the original OBSBasicPreview widget.
+    QPointer<PreviewHost> host_;
+    QPointer<QWidget> mainWindow_;
+    QPointer<QFrame> placeholder_;
+    QPointer<QPushButton> nativeButton_;
+    QPointer<QAction> toolsAction_;
+    QMetaObject::Connection placeholderDestroyed_;
+    bool nativeButtonWasHidden_ = false;
+    bool lastUsedIntegrated_ = false;
+    bool restoreNativeAfterStudio_ = false;
+    bool startedUp_ = false;
+    QString lastError_;
     QSpinBox *fps_, *width_, *height_;
     QComboBox *preset_;
-    QPushButton *apply_, *toggle_, *native_;
+    QPushButton *apply_, *toggle_;
+    QCheckBox *resume_;
     QLabel *status_, *metrics_;
     QTimer monitor_;
     QString configPath_;
@@ -144,6 +164,8 @@ class PreviewDock final : public QWidget {
     bool createDisplay() {
         if (display_)
             return true;
+        if (!host_)
+            return false;
         obs_video_info vi{};
         if (!obs_get_video_info(&vi)) {
             status_->setText(QStringLiteral("OBS video is not ready."));
@@ -197,7 +219,7 @@ class PreviewDock final : public QWidget {
             obs_display_destroy(display_);
             display_ = nullptr;
         }
-        host_->surface->hide();
+        if (host_) host_->surface->hide();
         metrics_->setText(QStringLiteral("Preview paused"));
     }
 
@@ -209,43 +231,209 @@ class PreviewDock final : public QWidget {
         cfg.setValue(QStringLiteral("preview/fps"), fps_->value());
         cfg.setValue(QStringLiteral("preview/width"), appliedW_);
         cfg.setValue(QStringLiteral("preview/height"), appliedH_);
+        cfg.setValue(QStringLiteral("preview/restore"), resume_->isChecked());
+        cfg.setValue(QStringLiteral("preview/integrated"), lastUsedIntegrated_);
+    }
+
+    void syncHostGeometry() {
+        if (host_ && placeholder_) {
+            host_->setGeometry(placeholder_->rect());
+            host_->placeSurface();
+            host_->raise();
+        }
+    }
+
+    bool resolvePlaceholder() {
+        mainWindow_ = static_cast<QWidget *>(obs_frontend_get_main_window());
+        if (!mainWindow_) return false;
+        // These are private Qt object names, checked against OBS 33.0.3.
+        // Fail closed rather than touching an unknown OBS UI layout.
+        auto *frame = mainWindow_->findChild<QFrame *>(QStringLiteral("previewDisabledWidget"));
+        auto *container = mainWindow_->findChild<QWidget *>(QStringLiteral("previewContainer"));
+        if (!frame || !container || frame->parentWidget() != container->parentWidget() ||
+            !container->findChild<QWidget *>(QStringLiteral("preview")))
+            return false;
+        auto *button = frame->findChild<QPushButton *>(QStringLiteral("enablePreviewButton"));
+        if (!button) return false;
+        placeholder_ = frame;
+        nativeButton_ = button;
+        return true;
+    }
+
+    void openSettings() {
+        if (auto *parentDock = qobject_cast<QDockWidget *>(parentWidget())) {
+            parentDock->show();
+            parentDock->raise();
+        } else {
+            show();
+        }
+    }
+
+    void previewMenu(QWidget *source, const QPoint &point) {
+        QMenu menu;
+        auto *edit = menu.addAction(QStringLiteral("Switch to native preview (edit sources)"));
+        auto *settings = menu.addAction(QStringLiteral("Preview Optimizer settings"));
+        QAction *chosen = menu.exec(source->mapToGlobal(point));
+        // Defer widget deletion until the native surface's menu signal returns.
+        if (chosen == edit)
+            QTimer::singleShot(0, this, [this]() { stop(true); });
+        else if (chosen == settings)
+            QTimer::singleShot(0, this, [this]() { openSettings(); });
+    }
+
+    void attachHost() {
+        nativeButtonWasHidden_ = nativeButton_->isHidden();
+        nativeButton_->hide();
+        host_ = new PreviewHost(placeholder_.data());
+        host_->setObjectName(QStringLiteral("Millenn1umIntegratedPreview"));
+        host_->setAspect(appliedW_, appliedH_);
+        placeholder_->installEventFilter(this);
+        // Release the display if the OBS placeholder unexpectedly goes away.
+        // Normal OBS exit releases it earlier, via the frontend event callback.
+        placeholderDestroyed_ = connect(placeholder_.data(), &QObject::destroyed, this, [this]() {
+            if (!requested_ || closing_) return;
+            requested_ = false;
+            destroyDisplay();
+            host_.clear();
+            placeholder_.clear();
+            nativeButton_.clear();
+            lastUsedIntegrated_ = false;
+            saveSettings();
+            monitor_.stop();
+        });
+        auto addMenu = [this](QWidget *widget) {
+            widget->setContextMenuPolicy(Qt::CustomContextMenu);
+            connect(widget, &QWidget::customContextMenuRequested, this,
+                    [this, widget](const QPoint &point) { previewMenu(widget, point); });
+        };
+        addMenu(host_.data());
+        addMenu(host_->surface);
+        syncHostGeometry();
+        host_->show();
+        host_->raise();
+    }
+
+    void detachHost() {
+        // Called only after callbacks and display have been removed.
+        QObject::disconnect(placeholderDestroyed_);
+        if (placeholder_) placeholder_->removeEventFilter(this);
+        if (host_) delete host_.data();
+        if (nativeButton_) nativeButton_->setVisible(!nativeButtonWasHidden_);
+        host_.clear();
+        nativeButton_.clear();
+        placeholder_.clear();
     }
 
     bool shouldRender() const {
-        return requested_ && !closing_ && isVisible() && !window()->isMinimized();
+        return requested_ && !closing_ && host_ && placeholder_ && mainWindow_ &&
+               mainWindow_->isVisible() && !mainWindow_->isMinimized() &&
+               placeholder_->isVisible() && host_->isVisible() &&
+               host_->width() > 0 && host_->height() > 0;
     }
 
     void updateStatus() {
         const bool studio = obs_frontend_preview_program_mode_active();
-        const bool native = obs_frontend_preview_enabled();
-        native_->setEnabled(!studio);
-        native_->setText(native ? QStringLiteral("Disable native preview")
-                                : QStringLiteral("Enable native preview"));
-        if (studio)
-            status_->setText(QStringLiteral("Studio Mode: this dock shows Program only. "
-                                            "For minimum load, exit Studio Mode."));
-        else if (native && display_)
-            status_->setText(QStringLiteral("Both previews are active. Disable the native "
-                                            "preview to avoid duplicate display work."));
-        else if (display_)
-            status_->setText(QStringLiteral("Program preview active. Stream and recording settings unchanged."));
+        toggle_->setEnabled(!studio || requested_);
+        toggle_->setText(requested_ ? QStringLiteral("Switch to native preview")
+                                    : QStringLiteral("Replace native preview"));
+        if (toolsAction_)
+            toolsAction_->setText(requested_ ? QStringLiteral("Preview Optimizer: switch to native preview")
+                                             : QStringLiteral("Preview Optimizer: use optimized preview"));
+        if (!lastError_.isEmpty())
+            status_->setText(lastError_);
+        else if (studio)
+            status_->setText(QStringLiteral("Exit Studio Mode to use integrated preview."));
+        else if (display_ && requested_)
+            status_->setText(QStringLiteral("Integrated preview active. Right-click it to edit sources or open settings."));
+        else if (requested_)
+            status_->setText(QStringLiteral("Integrated preview paused while OBS is hidden/minimized."));
         else
-            status_->setText(QStringLiteral("Start the optimized preview when ready."));
+            status_->setText(QStringLiteral("Native OBS preview mode. Streaming and recording are independent."));
     }
 
-    void stop() {
+    void stop(bool enableNative) {
         requested_ = false;
         destroyDisplay();
-        toggle_->setText(QStringLiteral("Start optimized preview"));
+        detachHost();
+        lastUsedIntegrated_ = false;
+        saveSettings();
+        if (enableNative) {
+            if (!obs_frontend_preview_program_mode_active())
+                obs_frontend_set_preview_enabled(true);
+            else
+                restoreNativeAfterStudio_ = true;
+        }
+        if (!isVisible()) monitor_.stop();
         updateStatus();
+    }
+
+    void fail(const QString &message) {
+        lastError_ = message;
+        // Native preview remains available even if integration is unsupported.
+        stop(true);
+        blog(LOG_WARNING, "[millenn1um-preview] Integrated preview could not start");
+    }
+
+    void begin() {
+        if (closing_ || requested_) return;
+        lastError_.clear();
+        if (obs_frontend_preview_program_mode_active()) {
+            lastError_ = QStringLiteral("Exit Studio Mode before replacing its preview.");
+            lastUsedIntegrated_ = false;
+            saveSettings();
+            updateStatus();
+            return;
+        }
+        if (!resolvePlaceholder()) {
+            fail(QStringLiteral("Unsupported OBS preview layout. Native preview retained."));
+            return;
+        }
+        requested_ = true;
+        attachHost();
+        // OBS itself hides the real preview and shows its placeholder.
+        // The plugin never reparents or destroys the real editing preview.
+        if (obs_frontend_preview_enabled())
+            obs_frontend_set_preview_enabled(false);
+        if (obs_frontend_preview_enabled()) {
+            fail(QStringLiteral("OBS could not disable the native preview."));
+            return;
+        }
+        host_->show();
+        syncHostGeometry();
+        lastUsedIntegrated_ = true;
+        saveSettings();
+        monitor_.start();
+        QTimer::singleShot(0, this, [this]() { poll(); });
+        updateStatus();
+    }
+
+    void toggleMode() {
+        lastError_.clear();
+        if (requested_) stop(true);
+        else begin();
     }
 
     void poll() {
         if (closing_) return;
+        if (requested_ && obs_frontend_preview_program_mode_active()) {
+            stop(true);
+            return;
+        }
+        // External hotkeys or "Enable Preview" win over the optimizer.
+        if (requested_ && obs_frontend_preview_enabled()) {
+            stop(false);
+            return;
+        }
+        if (requested_ && (!host_ || !placeholder_)) {
+            fail(QStringLiteral("OBS preview container is unavailable. Native preview restored."));
+            return;
+        }
         if (shouldRender() && !display_) {
+            obs_video_info video{};
+            if (!obs_get_video_info(&video))
+                return; // startup or temporary graphics reconfiguration
             if (!createDisplay()) {
-                requested_ = false;
-                toggle_->setText(QStringLiteral("Start optimized preview"));
+                fail(QStringLiteral("Could not start optimized display. Native preview restored."));
                 return;
             }
         } else if (!shouldRender() && display_) {
@@ -271,7 +459,6 @@ class PreviewDock final : public QWidget {
 public:
     PreviewDock() {
         setMinimumSize(220, 210);
-        host_ = new PreviewHost(this);
         auto *layout = new QVBoxLayout(this);
         auto *settings = new QGridLayout;
         fps_ = new QSpinBox(this);
@@ -288,6 +475,8 @@ public:
         height_->setValue(360);
         width_->setKeyboardTracking(false);
         height_->setKeyboardTracking(false);
+        resume_ = new QCheckBox(QStringLiteral("Restore optimized preview on startup"), this);
+        resume_->setChecked(true);
         preset_ = new QComboBox(this);
         preset_->addItem(QStringLiteral("Custom"), QSize());
         const QSize presets[] = {{320,180}, {480,270}, {640,360}, {854,480},
@@ -305,17 +494,17 @@ public:
             fps_->setValue(cfg.value(QStringLiteral("preview/fps"), 15).toInt());
             width_->setValue(cfg.value(QStringLiteral("preview/width"), 640).toInt());
             height_->setValue(cfg.value(QStringLiteral("preview/height"), 360).toInt());
+            resume_->setChecked(cfg.value(QStringLiteral("preview/restore"), true).toBool());
+            lastUsedIntegrated_ = cfg.value(QStringLiteral("preview/integrated"), false).toBool();
         }
         appliedW_ = width_->value();
         appliedH_ = height_->value();
         limit_.store(fps_->value(), std::memory_order_relaxed);
-        host_->setAspect(appliedW_, appliedH_);
         const int presetIndex = preset_->findData(QSize(appliedW_, appliedH_));
         preset_->setCurrentIndex(presetIndex >= 0 ? presetIndex : 0);
 
         apply_ = new QPushButton(QStringLiteral("Apply resolution"), this);
-        toggle_ = new QPushButton(QStringLiteral("Start optimized preview"), this);
-        native_ = new QPushButton(QStringLiteral("Disable native preview"), this);
+        toggle_ = new QPushButton(QStringLiteral("Replace native preview"), this);
         status_ = new QLabel(this);
         status_->setWordWrap(true);
         metrics_ = new QLabel(QStringLiteral("Preview paused"), this);
@@ -328,10 +517,9 @@ public:
         settings->addWidget(height_, 2, 3);
         settings->addWidget(apply_, 3, 0, 1, 4);
         layout->addLayout(settings);
-        layout->addWidget(host_, 1);
         layout->addWidget(metrics_);
         layout->addWidget(toggle_);
-        layout->addWidget(native_);
+        layout->addWidget(resume_);
         layout->addWidget(status_);
 
         connect(fps_, qOverload<int>(&QSpinBox::valueChanged), this, [this](int value) {
@@ -356,7 +544,7 @@ public:
         connect(apply_, &QPushButton::clicked, this, [this]() {
             appliedW_ = width_->value();
             appliedH_ = height_->value();
-            host_->setAspect(appliedW_, appliedH_);
+            if (host_) host_->setAspect(appliedW_, appliedH_);
             if (display_) {
                 // Use explicit physical render-buffer dimensions; window resize
                 // only changes the native surface geometry, not this resolution.
@@ -366,33 +554,61 @@ public:
             saveSettings();
             updateStatus();
         });
-        connect(toggle_, &QPushButton::clicked, this, [this]() {
-            if (requested_) {
-                stop();
-                return;
-            }
-            requested_ = true;
-            toggle_->setText(QStringLiteral("Stop optimized preview"));
-            poll();
-        });
-        connect(native_, &QPushButton::clicked, this, [this]() {
-            if (!obs_frontend_preview_program_mode_active())
-                obs_frontend_set_preview_enabled(!obs_frontend_preview_enabled());
-            updateStatus();
-        });
+        connect(toggle_, &QPushButton::clicked, this, [this]() { toggleMode(); });
+        connect(resume_, &QCheckBox::toggled, this, [this](bool) { saveSettings(); });
         monitor_.setInterval(500);
         connect(&monitor_, &QTimer::timeout, this, [this]() { poll(); });
         updateStatus();
     }
 
-    ~PreviewDock() override { shutdown(); }
+    ~PreviewDock() override {
+        shutdown();
+        if (toolsAction_) delete toolsAction_.data();
+    }
+
+    void installToolsAction() {
+        toolsAction_ = static_cast<QAction *>(obs_frontend_add_tools_menu_qaction(kName));
+        if (toolsAction_)
+            connect(toolsAction_.data(), &QAction::triggered, this, [this]() { toggleMode(); });
+        updateStatus();
+    }
+
+    void onReady() {
+        if (closing_ || startedUp_) return;
+        startedUp_ = true;
+        // Schedule after OBS finishes restoring its window and dock layout.
+        QTimer::singleShot(0, this, [this]() {
+            if (closing_ || !lastUsedIntegrated_ || requested_) return;
+            if (resume_->isChecked()) begin();
+            else stop(true);
+        });
+    }
+
+    void onStudioModeEnabled() {
+        if (!closing_ && requested_) stop(true);
+    }
+
+    void onStudioModeDisabled() {
+        if (!closing_ && restoreNativeAfterStudio_) {
+            restoreNativeAfterStudio_ = false;
+            obs_frontend_set_preview_enabled(true);
+        }
+        if (!closing_) updateStatus();
+    }
+
+    void onProfileChanging() {
+        if (!closing_ && requested_) stop(true);
+    }
+
     void shutdown() {
         if (closing_) return;
         closing_ = true;
         requested_ = false;
         monitor_.stop();
         destroyDisplay();
-        // Native preview is never changed automatically on unload.
+        detachHost();
+        // Leave the remembered mode intact. Do not call UI preview functions at
+        // OBS exit (its frontend API is about to be destroyed).
     }
 
 protected:
@@ -404,15 +620,20 @@ protected:
         }
     }
     void hideEvent(QHideEvent *e) override {
-        monitor_.stop();
-        if (!closing_) stop();
+        // Closing the settings dock must not close the central preview.
+        if (!requested_) monitor_.stop();
         QWidget::hideEvent(e);
     }
-    bool event(QEvent *e) override {
-        if (e->type() == static_cast<QEvent::Type>(QEvent::User + QEvent::Close) && !closing_)
-            stop();
-        return QWidget::event(e);
+    bool eventFilter(QObject *watched, QEvent *e) override {
+        if (!closing_ && watched == placeholder_.data()) {
+            if (e->type() == QEvent::Resize)
+                syncHostGeometry();
+            else if (e->type() == QEvent::Show || e->type() == QEvent::Hide)
+                QTimer::singleShot(0, this, [this]() { poll(); });
+        }
+        return QWidget::eventFilter(watched, e);
     }
+
 };
 
 QPointer<PreviewDock> dock;
@@ -421,9 +642,18 @@ bool exiting = false;
 
 void frontendEvent(enum obs_frontend_event event, void *data) {
     (void)data;
-    if (event == OBS_FRONTEND_EVENT_EXIT) {
+    if (!dock) return;
+    if (event == OBS_FRONTEND_EVENT_SCRIPTING_SHUTDOWN || event == OBS_FRONTEND_EVENT_EXIT) {
         exiting = true;
-        if (dock) dock->shutdown();
+        dock->shutdown();
+    } else if (event == OBS_FRONTEND_EVENT_FINISHED_LOADING) {
+        dock->onReady();
+    } else if (event == OBS_FRONTEND_EVENT_STUDIO_MODE_ENABLED) {
+        dock->onStudioModeEnabled();
+    } else if (event == OBS_FRONTEND_EVENT_STUDIO_MODE_DISABLED) {
+        dock->onStudioModeDisabled();
+    } else if (event == OBS_FRONTEND_EVENT_PROFILE_CHANGING) {
+        dock->onProfileChanging();
     }
 }
 } // namespace
@@ -436,8 +666,9 @@ bool obs_module_load(void) {
         return false;
     }
     added = true;
+    dock->installToolsAction();
     obs_frontend_add_event_callback(frontendEvent, nullptr);
-    blog(LOG_INFO, "[millenn1um-preview] Experimental preview optimizer v0.1 loaded");
+    blog(LOG_INFO, "[millenn1um-preview] Integrated preview optimizer v0.2 loaded");
     return true;
 }
 
