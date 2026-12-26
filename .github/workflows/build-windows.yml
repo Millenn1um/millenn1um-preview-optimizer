@@ -15,7 +15,7 @@ jobs:
       - name: Upload compiled Windows plugin
         uses: actions/upload-artifact@v4
         with:
-          name: Millenn1um_Preview_Optimizer_v0.2_Windows_x64
+          name: Millenn1um_Preview_Optimizer_v0.2.1_Windows_x64
           path: dist/
           if-no-files-found: error
           retention-days: 7

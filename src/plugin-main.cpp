@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Millenn1um Preview Optimizer v0.2, integrated Windows x64 Program preview.
+// Millenn1um Preview Optimizer v0.2.1, integrated Windows x64 Program preview.
 #include <obs-module.h>
 #include <obs-frontend-api.h>
 #include <graphics/graphics.h>
@@ -26,6 +26,7 @@
 #include <QShowEvent>
 #include <QSignalBlocker>
 #include <QSpinBox>
+#include <QSizePolicy>
 #include <QTimer>
 #include <QVBoxLayout>
 #include <QWidget>
@@ -91,6 +92,7 @@ class PreviewDock final : public QWidget {
     QPointer<QFrame> placeholder_;
     QPointer<QPushButton> nativeButton_;
     QPointer<QAction> toolsAction_;
+    QPointer<QPushButton> switchButton_;
     QMetaObject::Connection placeholderDestroyed_;
     bool nativeButtonWasHidden_ = false;
     bool lastUsedIntegrated_ = false;
@@ -300,6 +302,9 @@ class PreviewDock final : public QWidget {
             lastUsedIntegrated_ = false;
             saveSettings();
             monitor_.stop();
+            QTimer::singleShot(0, this, [this]() {
+                if (!closing_) updateStatus();
+            });
         });
         auto addMenu = [this](QWidget *widget) {
             widget->setContextMenuPolicy(Qt::CustomContextMenu);
@@ -331,11 +336,51 @@ class PreviewDock final : public QWidget {
                host_->width() > 0 && host_->height() > 0;
     }
 
+    bool installPreviewSwitcher() {
+        if (switchButton_) return true;
+        if (closing_) return false;
+        auto *window = static_cast<QWidget *>(obs_frontend_get_main_window());
+        if (!window) return false;
+
+        // OBS 33.0.3: canvasEditor is a direct item of the central
+        // QVBoxLayout. Keep our button outside BOTH preview surfaces
+        // so OBS switching visibility never hides the control.
+        auto *canvas = window->findChild<QWidget *>(QStringLiteral("canvasEditor"));
+        if (!canvas || !canvas->parentWidget()) return false;
+        auto *parent = canvas->parentWidget();
+        auto *layout = qobject_cast<QVBoxLayout *>(parent->layout());
+        if (!layout || layout->indexOf(canvas) < 0 ||
+            parent->objectName() != QStringLiteral("centralwidget"))
+            return false;
+
+        switchButton_ = new QPushButton(parent);
+        switchButton_->setObjectName(QStringLiteral("Millenn1umPreviewModeSwitcher"));
+        switchButton_->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+        switchButton_->setAutoDefault(false);
+        connect(switchButton_.data(), &QPushButton::clicked,
+                this, [this]() { toggleMode(); });
+        layout->insertWidget(layout->indexOf(canvas) + 1, switchButton_.data(),
+                             0, Qt::AlignRight);
+        updateStatus();
+        switchButton_->show();
+        return true;
+    }
+
     void updateStatus() {
         const bool studio = obs_frontend_preview_program_mode_active();
         toggle_->setEnabled(!studio || requested_);
         toggle_->setText(requested_ ? QStringLiteral("Switch to native preview")
                                     : QStringLiteral("Replace native preview"));
+        if (switchButton_) {
+            switchButton_->setEnabled(!studio || requested_);
+            switchButton_->setText(requested_ ? QStringLiteral("Switch to native preview")
+                                              : QStringLiteral("Switch to optimized preview"));
+            switchButton_->setToolTip(studio
+                ? QStringLiteral("Exit Studio Mode to use optimized preview.")
+                : requested_
+                    ? QStringLiteral("Restore the original OBS preview to edit sources.")
+                    : QStringLiteral("Use the configured preview FPS and resolution."));
+        }
         if (toolsAction_)
             toolsAction_->setText(requested_ ? QStringLiteral("Preview Optimizer: switch to native preview")
                                              : QStringLiteral("Preview Optimizer: use optimized preview"));
@@ -570,6 +615,7 @@ public:
         toolsAction_ = static_cast<QAction *>(obs_frontend_add_tools_menu_qaction(kName));
         if (toolsAction_)
             connect(toolsAction_.data(), &QAction::triggered, this, [this]() { toggleMode(); });
+        installPreviewSwitcher();
         updateStatus();
     }
 
@@ -578,14 +624,19 @@ public:
         startedUp_ = true;
         // Schedule after OBS finishes restoring its window and dock layout.
         QTimer::singleShot(0, this, [this]() {
-            if (closing_ || !lastUsedIntegrated_ || requested_) return;
+            if (closing_) return;
+            if (!installPreviewSwitcher())
+                blog(LOG_WARNING, "[millenn1um-preview] Preview switch button unavailable; use Tools or the settings dock");
+            if (!lastUsedIntegrated_ || requested_) return;
             if (resume_->isChecked()) begin();
             else stop(true);
         });
     }
 
     void onStudioModeEnabled() {
-        if (!closing_ && requested_) stop(true);
+        if (closing_) return;
+        if (requested_) stop(true);
+        else updateStatus();
     }
 
     void onStudioModeDisabled() {
@@ -607,6 +658,9 @@ public:
         monitor_.stop();
         destroyDisplay();
         detachHost();
+        // Only remove the button owned by the plugin. OBS owns the layout.
+        if (switchButton_) delete switchButton_.data();
+        switchButton_.clear();
         // Leave the remembered mode intact. Do not call UI preview functions at
         // OBS exit (its frontend API is about to be destroyed).
     }
@@ -668,7 +722,7 @@ bool obs_module_load(void) {
     added = true;
     dock->installToolsAction();
     obs_frontend_add_event_callback(frontendEvent, nullptr);
-    blog(LOG_INFO, "[millenn1um-preview] Integrated preview optimizer v0.2 loaded");
+    blog(LOG_INFO, "[millenn1um-preview] Integrated preview optimizer v0.2.1 loaded");
     return true;
 }
 
