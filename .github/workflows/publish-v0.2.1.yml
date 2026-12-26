@@ -1,0 +1,64 @@
+name: Publish v0.2.1 public preview
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/publish-v0.2.1.yml'
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: write
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TESTED_RUN: '51892596525'
+      TESTED_COMMIT: 'd6cf408f0178f65319357c002a0058395cee5f85'
+      ARTIFACT_NAME: Millenn1um_Preview_Optimizer_v0.2.1_Windows_x64
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify and retrieve the original tested Windows build
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh run view "$TESTED_RUN" --json headSha,conclusion | jq -e --arg sha "$TESTED_COMMIT" '.headSha == $sha and .conclusion == "success"'
+          gh api "repos/$GH_REPO/actions/artifacts/17890766332" | jq -e --arg sha "$TESTED_COMMIT" --arg name "$ARTIFACT_NAME" '.name == $name and .expired == false and .workflow_run.head_sha == $sha'
+          gh run download "$TESTED_RUN" --name "$ARTIFACT_NAME" --dir package
+          test -s package/obs-plugins/64bit/millenn1um-preview-optimizer.dll
+          python3 - <<'PY'
+          from pathlib import Path
+          for first, second in (
+              ("src/plugin-main.cpp", "package/source/src/plugin-main.cpp"),
+              ("src/preview_core.hpp", "package/source/src/preview_core.hpp"),
+              ("build-windows.ps1", "package/source/build-windows.ps1"),
+              ("LICENSE", "package/LICENSE"),
+              ("LICENSE", "package/source/LICENSE"),
+          ):
+              if Path(first).read_bytes().replace(b"\r\n", b"\n") != Path(second).read_bytes().replace(b"\r\n", b"\n"):
+                  raise SystemExit(f"Source mismatch: {first}")
+          PY
+      - name: Prepare release package
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp README.md INSTALL.md RELEASE-NOTES.md package/
+          mkdir -p package/source/tests
+          cp tests/preview_core_test.cpp package/source/tests/
+          cp README.md INSTALL.md package/source/
+          (cd package && zip -rq "../${ARTIFACT_NAME}.zip" .)
+          sha256sum "${ARTIFACT_NAME}.zip" > SHA256SUMS.txt
+      - name: Publish the prerelease
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view v0.2.1 >/dev/null 2>&1; then
+            echo "v0.2.1 already exists; refusing to overwrite it."
+            exit 1
+          fi
+          gh release create v0.2.1 "${ARTIFACT_NAME}.zip" SHA256SUMS.txt --target "$GITHUB_SHA" --title "Millenn1um Preview Optimizer v0.2.1 — Public Preview" --notes-file RELEASE-NOTES.md --prerelease
